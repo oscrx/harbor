@@ -26,7 +26,8 @@ publish() {
 	local wt=$1 branch owner
 	branch=$(git -C "$wt" symbolic-ref --short HEAD)
 	git -C "$wt" push -u "$REMOTE" "$branch"
-	git worktree remove "$wt"
+	git worktree remove "$wt" 2>/dev/null ||
+		echo "Kept $wt because it has local changes; remove it with: git worktree remove --force $wt"
 	owner=$(git remote get-url "$REMOTE" | sed -E 's#.*github\.com[:/]([^/]+)/.*#\1#' | tr '[:upper:]' '[:lower:]')
 	echo
 	echo "Pushed $branch. Building ghcr.io/$owner/harbor-core:$branch"
