@@ -1,11 +1,12 @@
 name: Build patched harbor-core
 
 # Builds harbor-core from a release tag plus local patches and pushes it to GHCR.
-# Branch naming: <upstream tag>-<patch name>, e.g. v2.16.0-proxycache-retry.
+# Build branches are named <release tag>-<name>, e.g. v2.16.0-proxycache-retry;
+# .github/patched-core/release.sh ports one to another release.
 on:
   push:
     branches:
-      - 'v*-proxycache-retry'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
   workflow_dispatch:
 
 permissions:
@@ -17,8 +18,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SWAGGER_VERSION: v0.33.1
   PKG_PATH: github.com/goharbor/harbor/src/pkg
+  UPSTREAM_URL: https://github.com/goharbor/harbor.git
 
 jobs:
   build:
@@ -32,44 +33,67 @@ jobs:
           go-version-file: src/go.mod
           cache-dependency-path: src/go.sum
 
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
       - name: Resolve versions
         id: meta
         run: |
           upstream_tag="$(cat VERSION)"
-          short_sha="$(git rev-parse --short=8 HEAD)"
           owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
           echo "upstream_tag=${upstream_tag}" >> "$GITHUB_OUTPUT"
-          echo "short_sha=${short_sha}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
+          echo "swagger_version=$(sed -n 's/^SWAGGER_VERSION=//p' Makefile)" >> "$GITHUB_OUTPUT"
           echo "image=ghcr.io/${owner}/harbor-core" >> "$GITHUB_OUTPUT"
           echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
 
+      # Older releases were published for amd64 only; build what upstream has.
+      - name: Detect platforms of the upstream image
+        id: platforms
+        run: |
+          ref="goharbor/harbor-core:${{ steps.meta.outputs.upstream_tag }}"
+          raw="$(docker buildx imagetools inspect --raw "$ref")"
+          if jq -e '.manifests' >/dev/null <<<"$raw"; then
+            archs="$(jq -r '[.manifests[].platform | select(.os == "linux" and .architecture != "unknown") | .architecture] | unique | join(" ")' <<<"$raw")"
+          else
+            archs="$(docker buildx imagetools inspect "$ref" --format '{{json .Image}}' | jq -r '.architecture')"
+          fi
+          [ -n "$archs" ] || { echo "no linux platforms found for $ref"; exit 1; }
+          echo "$ref: $archs"
+          echo "archs=${archs}" >> "$GITHUB_OUTPUT"
+          echo "platforms=$(printf 'linux/%s,' $archs | sed 's/,$//')" >> "$GITHUB_OUTPUT"
+
       - name: Generate API server code (same as make gen_apis)
         run: |
-          go install github.com/go-swagger/go-swagger/cmd/swagger@${SWAGGER_VERSION}
+          go install github.com/go-swagger/go-swagger/cmd/swagger@${{ steps.meta.outputs.swagger_version }}
           rm -rf src/server/v2.0/models src/server/v2.0/restapi
           "$(go env GOPATH)/bin/swagger" generate server \
             --template-dir=tools/swagger/templates --exclude-main \
             --additional-initialism=CVE --additional-initialism=GC --additional-initialism=OIDC \
             -f api/v2.0/swagger.yaml -A harbor --target src/server/v2.0 -q
 
-      - name: Test patched packages
-        working-directory: src
-        run: go test ./controller/proxy/... ./pkg/registry/...
+      - name: Test packages changed since the release
+        run: |
+          tag='${{ steps.meta.outputs.upstream_tag }}'
+          git fetch -q --depth=1 --no-tags "$UPSTREAM_URL" "refs/tags/${tag}:refs/tags/${tag}"
+          pkgs="$(git diff --name-only "$tag" HEAD -- 'src/*.go' |
+            xargs -r -n1 dirname | sort -u |
+            while read -r d; do [ -d "$d" ] && echo "./${d#src/}"; done)"
+          if [ -z "$pkgs" ]; then echo "No Go packages changed since $tag"; exit 0; fi
+          echo "Testing:" $pkgs
+          cd src && go test $pkgs
 
-      - name: Build harbor_core (linux/amd64, linux/arm64)
+      - name: Build harbor_core
         working-directory: src
         env:
           CGO_ENABLED: '0'
           GOOS: linux
         run: |
           ldflags="-w -s -X ${PKG_PATH}/version.GitCommit=${{ steps.meta.outputs.short_sha }} -X ${PKG_PATH}/version.ReleaseVersion=${{ steps.meta.outputs.upstream_tag }}"
-          for arch in amd64 arm64; do
+          for arch in ${{ steps.platforms.outputs.archs }}; do
             GOARCH="$arch" go build -buildvcs=false -tags "include_oss include_gcs" \
               -ldflags "$ldflags" -o "../.github/patched-core/harbor_core-${arch}" ./core
           done
           file ../.github/patched-core/harbor_core-*
-
-      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
 
       - name: Log in to GHCR
         run: echo '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
@@ -79,7 +103,7 @@ jobs:
           image='${{ steps.meta.outputs.image }}'
           tag='${{ steps.meta.outputs.tag }}'
           docker buildx build \
-            --platform linux/amd64,linux/arm64 \
+            --platform '${{ steps.platforms.outputs.platforms }}' \
             --build-arg UPSTREAM_TAG='${{ steps.meta.outputs.upstream_tag }}' \
             --label org.opencontainers.image.source='${{ github.server_url }}/${{ github.repository }}' \
             --label org.opencontainers.image.revision='${{ github.sha }}' \
@@ -88,7 +112,7 @@ jobs:
             -t "${image}:${tag}-${{ steps.meta.outputs.short_sha }}" \
             --push .github/patched-core
           {
-            echo "### Pushed"
+            echo "### Pushed (${{ steps.platforms.outputs.platforms }})"
             echo "- \`${image}:${tag}\`"
             echo "- \`${image}:${tag}-${{ steps.meta.outputs.short_sha }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
